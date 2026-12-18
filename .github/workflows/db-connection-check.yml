@@ -1,0 +1,87 @@
+name: DB connection check
+on:
+  push:
+    branches: [ops/backup-connection-check]
+    paths: [.github/workflows/db-connection-check.yml]
+permissions: {}
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: Make PostgreSQL client available
+        run: |
+          if ! command -v psql >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install --yes postgresql-client
+          fi
+      - name: Check production connection without making a dump
+        env:
+          DATABASE_URL_DIRECT: ${{ secrets.DATABASE_URL_DIRECT }}
+          BACKUP_SOURCE_PROJECT_REF: ${{ vars.BACKUP_SOURCE_PROJECT_REF }}
+          BACKUP_DB_CA_CERT: ${{ vars.BACKUP_DB_CA_CERT }}
+        run: |
+          node --input-type=module <<'JS'
+          import { spawnSync } from 'node:child_process';
+          import { connect } from 'node:net';
+          import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+          import { join } from 'node:path';
+          const die = message => { console.error(message); process.exit(1); };
+          const ref = process.env.BACKUP_SOURCE_PROJECT_REF;
+          if (!/^[a-z0-9]{20}$/.test(ref ?? '')) die('Project reference is missing or malformed.');
+          await new Promise(resolve => {
+            const socket = connect({ host: 'db.' + ref + '.supabase.co', port: 5432, family: 6 });
+            let done = false;
+            const report = reachable => {
+              if (done) return;
+              done = true;
+              socket.destroy();
+              console.log(reachable ? 'Direct IPv6 TCP reachable.' : 'Direct IPv6 TCP not reachable on this runner.');
+              resolve();
+            };
+            socket.once('connect', () => report(true));
+            socket.once('error', () => report(false));
+            socket.setTimeout(5000, () => report(false));
+          });
+          if (!process.env.DATABASE_URL_DIRECT) die('DATABASE_URL_DIRECT is missing.');
+          let url, user, password;
+          try {
+            url = new URL(process.env.DATABASE_URL_DIRECT);
+            user = decodeURIComponent(url.username);
+            password = decodeURIComponent(url.password);
+          } catch { die('Database connection URI could not be parsed.'); }
+          const direct = url.hostname === 'db.' + ref + '.supabase.co' && user === 'postgres';
+          const session = /^aws-\d+-[a-z0-9-]+\.pooler\.supabase\.com$/.test(url.hostname) && user === 'postgres.' + ref;
+          if (!['postgres:', 'postgresql:'].includes(url.protocol) || !['', '5432'].includes(url.port) ||
+              url.pathname !== '/postgres' || !password || /[\u0000\r\n]/.test(password) || url.hash ||
+              [...url.searchParams.keys()].some(x => x !== 'sslmode') || !(direct || session)) {
+            die('Connection URI does not match this project on Direct or Session pooler port 5432.');
+          }
+          const dir = mkdtempSync(join(process.env.RUNNER_TEMP, 'stock-connection-'));
+          let result;
+          try {
+            let root = '/etc/ssl/certs/ca-certificates.crt';
+            if (process.env.BACKUP_DB_CA_CERT?.trim()) {
+              root = join(dir, 'ca.pem');
+              writeFileSync(root, process.env.BACKUP_DB_CA_CERT);
+            }
+            result = spawnSync('psql', ['-XAtw', '-v', 'ON_ERROR_STOP=1', '-c', 'SELECT 1'], {
+              encoding: 'utf8', timeout: 21000, env: {
+                PATH: process.env.PATH, LANG: 'C', LC_ALL: 'C', PGHOST: url.hostname, PGPORT: '5432',
+                PGDATABASE: 'postgres', PGUSER: user, PGPASSWORD: password, PGSSLMODE: 'verify-full',
+                PGSSLROOTCERT: root, PGCONNECT_TIMEOUT: '12', PGOPTIONS: '-c default_transaction_read_only=on'
+              }
+            });
+          } finally { rmSync(dir, { recursive: true, force: true }); }
+          if (result.status === 0 && result.stdout.trim() === '1') {
+            console.log('Database authentication and read-only query succeeded.');
+          } else if (/password authentication failed|no password supplied/i.test(result.stderr ?? '')) {
+            die('Database rejected the password.');
+          } else if (/tenant.*user not found/i.test(result.stderr ?? '')) {
+            die('Pooler rejected the project or username.');
+          } else if (/certificate|SSL/i.test(result.stderr ?? '')) {
+            die('Database TLS verification failed.');
+          } else {
+            die('Database connection could not be completed.');
+          }
+          JS
