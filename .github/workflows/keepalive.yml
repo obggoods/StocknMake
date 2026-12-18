@@ -11,6 +11,7 @@ permissions:
 jobs:
   ping:
     if: github.ref == 'refs/heads/main'
+    environment: production-backup
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -34,7 +35,7 @@ jobs:
       - name: Check the production database
         if: ${{ !cancelled() && steps.install_client.outcome == 'success' }}
         env:
-          DATABASE_URL_DIRECT: ${{ secrets.DATABASE_URL_DIRECT }}
+          DATABASE_URL_DIRECT: ${{ secrets.BACKUP_DATABASE_URL }}
           BACKUP_SOURCE_PROJECT_REF: ${{ vars.BACKUP_SOURCE_PROJECT_REF }}
           BACKUP_DB_CA_CERT: ${{ vars.BACKUP_DB_CA_CERT }}
         run: node scripts/db-backup.mjs health

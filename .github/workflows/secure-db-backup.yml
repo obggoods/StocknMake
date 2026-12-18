@@ -1,0 +1,84 @@
+name: Encrypted DB Backup
+
+on:
+  schedule:
+    - cron: "0 18 * * *"
+  workflow_dispatch:
+    inputs:
+      preflight_only:
+        description: "Verify the database connection and private destination without creating a dump"
+        type: boolean
+        default: true
+      notification_test:
+        description: "Trigger a deliberate failure without connecting to the database"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: production-db-backup
+  cancel-in-progress: false
+
+jobs:
+  backup:
+    if: github.ref == 'refs/heads/main' && !inputs.notification_test && (github.event_name == 'workflow_dispatch' || vars.BACKUP_SCHEDULE_ENABLED == 'true')
+    environment: production-backup
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check direct IPv6 reachability
+        if: ${{ inputs.preflight_only }}
+        env:
+          BACKUP_SOURCE_PROJECT_REF: ${{ vars.BACKUP_SOURCE_PROJECT_REF }}
+        run: node scripts/db-backup.mjs ipv6
+
+      - name: Install PostgreSQL 17 and 18 clients from PGDG
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes ca-certificates curl openssl
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl --fail --silent --show-error https://www.postgresql.org/media/keys/ACCC4CF8.asc \
+            --output /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc
+          printf '%s\n' 'deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt noble-pgdg main' \
+            | sudo tee /etc/apt/sources.list.d/stock-backup-pgdg.list > /dev/null
+          sudo apt-get update
+          sudo apt-get install --yes postgresql-client-17 postgresql-client-18
+
+      - name: Verify or back up to private Storage
+        env:
+          DATABASE_URL_DIRECT: ${{ secrets.BACKUP_DATABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.BACKUP_STORAGE_KEY }}
+          BACKUP_SOURCE_PROJECT_REF: ${{ vars.BACKUP_SOURCE_PROJECT_REF }}
+          BACKUP_DB_CA_CERT: ${{ vars.BACKUP_DB_CA_CERT }}
+          BACKUP_RECIPIENT_CERT: ${{ vars.BACKUP_RECIPIENT_CERT }}
+          PREFLIGHT_ONLY: ${{ inputs.preflight_only }}
+        run: |
+          if [[ "$PREFLIGHT_ONLY" == "true" ]]; then
+            node scripts/db-backup.mjs preflight
+          else
+            node scripts/db-backup.mjs backup
+          fi
+
+      - name: Record backup failure
+        if: failure()
+        run: |
+          echo "::error::DB Backup failed. Check which step failed and the last verified backup."
+          printf '## DB Backup failed\n\nCheck the failed step and the last verified backup.\n' >> "$GITHUB_STEP_SUMMARY"
+
+  notification_test:
+    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.notification_test
+    permissions: {}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Trigger a test alert
+        run: |
+          echo "::error::Intentional failure to verify GitHub Actions notifications."
+          exit 1

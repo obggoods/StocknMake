@@ -239,10 +239,10 @@ export async function encryptArchives(directory, pem, output, openssl = 'openssl
 }
 
 function storageConnection(settings) {
-  const origin = settings.SUPABASE_URL?.replace(/\/$/, '');
+  const origin = 'https://' + projectRef(settings.BACKUP_SOURCE_PROJECT_REF) + '.supabase.co';
   const key = settings.SUPABASE_SERVICE_ROLE_KEY;
-  if (origin !== 'https://' + settings.BACKUP_SOURCE_PROJECT_REF + '.supabase.co' || !key) {
-    throw new BackupError('Backup Storage must be configured for the verified production project.');
+  if (!key) {
+    throw new BackupError('Set the environment-only BACKUP_STORAGE_KEY for the verified production project.');
   }
   const headers = { apikey: key };
   if (key.startsWith('eyJ')) headers.Authorization = 'Bearer ' + key;
