@@ -1,0 +1,51 @@
+name: Manual encrypted DB backup
+
+on:
+  push:
+    branches: [ops/manual-secure-backup]
+    paths: [.github/workflows/manual-secure-backup.yml]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: production-db-backup
+  cancel-in-progress: false
+
+jobs:
+  backup:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install PostgreSQL 17 and 18 clients from PGDG
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes ca-certificates curl openssl
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl --fail --silent --show-error https://www.postgresql.org/media/keys/ACCC4CF8.asc \
+            --output /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc
+          printf '%s\n' 'deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt noble-pgdg main' \
+            | sudo tee /etc/apt/sources.list.d/stock-backup-pgdg.list > /dev/null
+          sudo apt-get update
+          sudo apt-get install --yes postgresql-client-17 postgresql-client-18
+
+      - name: Create one encrypted backup in private Storage
+        env:
+          DATABASE_URL_DIRECT: ${{ secrets.DATABASE_URL_DIRECT }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          BACKUP_SOURCE_PROJECT_REF: ${{ vars.BACKUP_SOURCE_PROJECT_REF }}
+          BACKUP_DB_CA_CERT: ${{ vars.BACKUP_DB_CA_CERT }}
+          BACKUP_RECIPIENT_CERT: ${{ vars.BACKUP_RECIPIENT_CERT }}
+        run: node scripts/db-backup.mjs backup
+
+      - name: Record backup failure
+        if: failure()
+        run: |
+          echo "::error::DB Backup failed. Check which step failed and the last verified backup."
+          printf '## DB Backup failed\n\nCheck the failed step and the last verified backup.\n' >> "$GITHUB_STEP_SUMMARY"
