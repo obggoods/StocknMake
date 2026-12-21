@@ -9,7 +9,7 @@ export default function AppLayout(props: {
   sessionEmail: string
   isAdmin: boolean
   billingPlan?: "free" | "basic" | "premium"
-  onLogout: () => void
+  onLogout: () => Promise<void>
 }) {
   const { sessionEmail, isAdmin, billingPlan, onLogout } = props
 

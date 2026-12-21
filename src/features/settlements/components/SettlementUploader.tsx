@@ -36,14 +36,10 @@ import { useAppData } from "@/features/core/useAppData"
 
 import {
   createProductDB,
-  getSettlementV2ByMarketplaceMonthDB,
-  upsertInventoryItemsBatchDB, // ✅ 추가
   getMarketplaceCommissionRateDB,
-  replaceSettlementLinesDB,
-  createSettlementHeaderDB,
-  recomputeSettlementProductStatsDB,
 } from "@/data/store.supabase"
 
+import { inventoryOperation, type SettlementReceipt, type SettlementSave } from "@/data/inventoryHistory"
 import { generateId } from "@/data/store"
 import {
   formatCommissionPercent,
@@ -95,8 +91,7 @@ function parseIntSafe(v: string): number {
   const t = (v ?? "").trim()
   if (!t) return 0
   const n = Number(t.replace(/,/g, ""))
-  if (!Number.isFinite(n)) return 0
-  return Math.max(0, Math.floor(n))
+  return Number.isFinite(n) ? n : 0
 }
 
 function parseMoneySafe(v: string): number {
@@ -351,6 +346,8 @@ export default function SettlementUploader({ onSaved, onManualSettlement }: Sett
 
   const inputRef = useRef<HTMLInputElement | null>(null)
   const [busy, setBusy] = useState(false)
+  const summarySaving = useRef(false)
+  const uploadSaving = useRef(false)
   const [rows, setRows] = useState<PreviewRow[] | null>(null)
   const [lastFileName, setLastFileName] = useState<string>("")
   const [applyToInventory, setApplyToInventory] = useState<boolean>(true)
@@ -473,7 +470,7 @@ export default function SettlementUploader({ onSaved, onManualSettlement }: Sett
         const storeName = (r.store ?? "").trim()
         const period = (r.period ?? "").trim()
         const barcode = String(r.barcode ?? "").trim()
-        const soldQty = Math.max(0, Math.floor(r.sold_qty ?? 0))
+        const soldQty = r.sold_qty ?? 0
         const unitPrice = Math.max(0, Math.round(r.unit_price ?? 0))
         const currency = (r.currency ?? "KRW").trim().toUpperCase() || "KRW"
 
@@ -496,8 +493,8 @@ export default function SettlementUploader({ onSaved, onManualSettlement }: Sett
             error: "barcode 또는 제품명이 필요합니다.",
           }
         }
-        if (soldQty <= 0) {
-          return { idx: i + 1, storeName, period, barcode, soldQty, unitPrice, currency, status: "error", error: "sold_qty는 1 이상이어야 합니다." }
+        if (!Number.isInteger(soldQty) || soldQty <= 0 || soldQty > 2147483647) {
+          return { idx: i + 1, storeName, period, barcode, soldQty, unitPrice, currency, status: "error", error: "판매 수량은 1 이상의 정수여야 합니다." }
         }
         if (unitPrice <= 0) {
           return { idx: i + 1, storeName, period, barcode, soldQty, unitPrice, currency, status: "error", error: "unit_price는 1 이상이어야 합니다." }
@@ -670,88 +667,72 @@ export default function SettlementUploader({ onSaved, onManualSettlement }: Sett
   }, [canBuildPreview, sheetRows, mapping, buildPreview, a.data.stores, selectedStoreId, selectedMonth])
 
   async function saveSummarySettlement() {
+    if (busy || summarySaving.current) return
+
+    if (!summaryStoreId) {
+      toast.error("입점처를 선택해주세요.")
+      return
+    }
+
+    if (!summaryMonth) {
+      toast.error("정산 월을 선택해주세요.")
+      return
+    }
+
+    const grossAmount = Number(String(summaryGrossAmount).replace(/,/g, "").trim())
+
+    if (!Number.isFinite(grossAmount) || grossAmount <= 0) {
+      toast.error("판매총액을 올바르게 입력해주세요.")
+      return
+    }
+
+    if (grossAmount > 1000000000000) {
+      toast.error("판매총액이 너무 큽니다. 값을 다시 확인해주세요.")
+      return
+    }
+
+    const commissionRatePercent = Number(formatCommissionPercent(commissionRate ?? 0))
+
+    if (!Number.isFinite(commissionRatePercent) || commissionRatePercent < 0 || commissionRatePercent > 100) {
+      toast.error("수수료율은 0~100 사이로 입력해주세요.")
+      return
+    }
+
+    const commissionRateDecimal = commissionRatePercent / 100
+
+    summarySaving.current = true
+    setBusy(true)
     try {
-      if (busy) return
-
-      if (!summaryStoreId) {
-        toast.error("입점처를 선택해주세요.")
-        return
-      }
-
-      if (!summaryMonth) {
-        toast.error("정산 월을 선택해주세요.")
-        return
-      }
-
-      const grossAmount = Number(String(summaryGrossAmount).replace(/,/g, "").trim())
-
-      if (!Number.isFinite(grossAmount) || grossAmount <= 0) {
-        toast.error("판매총액을 올바르게 입력해주세요.")
-        return
-      }
-
-      if (grossAmount > 1000000000000) {
-        toast.error("판매총액이 너무 큽니다. 값을 다시 확인해주세요.")
-        return
-      }
-
-      const commissionRatePercent = Number(formatCommissionPercent(commissionRate ?? 0))
-
-      if (!Number.isFinite(commissionRatePercent) || commissionRatePercent < 0 || commissionRatePercent > 100) {
-        toast.error("수수료율은 0~100 사이로 입력해주세요.")
-        return
-      }
-
-      const commissionRateDecimal = commissionRatePercent / 100
-      const commissionAmount = Math.round(grossAmount * commissionRateDecimal)
-      const netAmount = grossAmount - commissionAmount
-
-      const saved = await createSettlementHeaderDB({
-        marketplaceId: summaryStoreId,
-        periodMonth: summaryMonth,
-        currency: "KRW",
-        grossAmount,
-        commissionRate: commissionRateDecimal,
-        commissionAmount,
-        netAmount,
-        rowsCount: 0,
-        sourceFilename: null,
-        applyToInventory: false,
-        settlementType: "summary",
-      })
-
-      await replaceSettlementLinesDB({
-        settlementId: saved.id,
-        marketplaceId: summaryStoreId,
-        lines: [],
-      })
-
-      await recomputeSettlementProductStatsDB({
-        marketplaceId: summaryStoreId,
-        periodMonth: summaryMonth,
-      })
-
+      await inventoryOperation<SettlementReceipt[]>("settlement_upload", [{
+        marketplaceId: summaryStoreId, periodMonth: summaryMonth, grossAmount,
+        commissionRate: commissionRateDecimal, settlementType: "summary",
+      } satisfies SettlementSave])
       setSummaryOpen(false)
       setSummaryStoreId("")
       setSummaryGrossAmount("")
-
-      if (typeof (a as any).refresh === "function") {
-        await (a as any).refresh()
-      }
-
-      if (onSaved) {
-        await onSaved()
-      }
-
       toast.success("판매총액 정산이 저장되었습니다.")
-    } catch (error: any) {
-      console.error(error)
-      toast.error(error?.message ?? "판매총액 정산 저장 중 오류가 발생했습니다.")
+
+      try {
+        if (onSaved) await onSaved()
+        else await a.refresh()
+      } catch {
+        toast.message("정산은 저장됐어요. 목록을 새로고침해 주세요.")
+      }
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : ""
+      if (reason === "DUPLICATE_SUMMARY_SETTLEMENT") {
+        toast.message("선택한 입점처와 월에 이미 판매총액 정산이 있어요.")
+      } else {
+        toast.error(reason || "판매총액 정산을 저장하지 못했어요. 다시 시도해 주세요.")
+      }
+    } finally {
+      summarySaving.current = false
+      setBusy(false)
     }
   }
 
   const apply = useCallback(async () => {
-    if (!rows || rows.length === 0) return
+    if (uploadSaving.current || !rows || rows.length === 0) return
 
     if (rows.some((r) => !r.ignored && r.status === "error")) {
       toast.error("오류가 있는 행이 있어 적용할 수 없습니다. (삭제해서 제외할 수 있어요)")
@@ -783,6 +764,7 @@ export default function SettlementUploader({ onSaved, onManualSettlement }: Sett
     }
 
     try {
+      uploadSaving.current = true
       setBusy(true)
 
       const requestedInventoryApply = applyToInventory
@@ -792,52 +774,13 @@ export default function SettlementUploader({ onSaved, onManualSettlement }: Sett
         confirmedInventoryApply = window.confirm("판매 수량을 재고에 반영하시겠습니까?")
       }
 
+      const groups: SettlementSave[] = []
       for (const g of byStoreMonth.values()) {
-        const existingForThisMonth = await getSettlementV2ByMarketplaceMonthDB({
-          marketplaceId: g.storeId,
-          periodMonth: g.month,
-        })
-
-        const shouldApplyInventoryFinal =
-          confirmedInventoryApply && !existingForThisMonth?.id
-
-        const agg = new Map<
-          string,
-          { productId: string; productName: string; soldQty: number; unitPrice: number; gross: number }
-        >()
-
-        for (const r of g.rows) {
-          const k = r.productId
-          const prev = agg.get(k)
-
-          if (!prev) {
-            const gross = r.soldQty * r.unitPrice
-            agg.set(k, {
-              productId: r.productId,
-              productName: r.productName ?? "",
-              soldQty: r.soldQty,
-              unitPrice: r.unitPrice,
-              gross,
-            })
-          } else {
-            prev.soldQty += r.soldQty
-            prev.unitPrice = r.unitPrice
-            prev.gross = prev.soldQty * prev.unitPrice
-          }
+        const aggregated = new Map<string, NonNullable<SettlementSave["lines"]>[number]>()
+        for (const row of g.rows) {
+          const quantity = (aggregated.get(row.productId)?.quantity ?? 0) + row.soldQty
+          aggregated.set(row.productId, { productId: row.productId, quantity, unitPrice: row.unitPrice })
         }
-
-        const lines = Array.from(agg.values()).map((x) => ({
-          productId: x.productId,
-          productNameRaw: x.productName || "(unknown)",
-          productNameMatched: x.productName || null,
-          skuRaw: null as string | null,
-          qtySold: x.soldQty,
-          unitPrice: x.unitPrice,
-          grossAmount: x.gross,
-          matchStatus: "matched" as const,
-        }))
-
-        const grossAmount = lines.reduce((sum, l) => sum + l.grossAmount, 0)
 
         let commissionRateFinal = Number(formatCommissionPercent(commissionRate ?? 0)) / 100
         let storeCommissionRateFromDB = 0
@@ -860,65 +803,17 @@ export default function SettlementUploader({ onSaved, onManualSettlement }: Sett
           }
         }
 
-        const commissionAmount = Math.round(grossAmount * commissionRateFinal)
-        const netAmount = grossAmount - commissionAmount
-
-        const settlement = await createSettlementHeaderDB({
-          marketplaceId: g.storeId,
-          periodMonth: g.month,
-          currency: "KRW",
-          grossAmount,
-          commissionRate: commissionRateFinal,
-          commissionAmount,
-          netAmount,
-          rowsCount: lines.length,
-          sourceFilename: lastFileName || null,
-          applyToInventory: shouldApplyInventoryFinal,
-          settlementType: "detailed",
+        groups.push({
+          marketplaceId: g.storeId, periodMonth: g.month, commissionRate: commissionRateFinal,
+          sourceFilename: lastFileName || null, applyToInventory: confirmedInventoryApply,
+          settlementType: "detailed", lines: Array.from(aggregated.values()),
         })
-
-        await replaceSettlementLinesDB({
-          settlementId: settlement.id,
-          marketplaceId: g.storeId,
-          lines,
-        })
-
-        await recomputeSettlementProductStatsDB({
-          marketplaceId: g.storeId,
-          periodMonth: g.month,
-        })
-
-        if (shouldApplyInventoryFinal) {
-          const newQty = new Map<string, number>()
-
-          for (const l of lines) {
-            const pid = String(l.productId ?? "")
-            if (!pid) continue
-            newQty.set(pid, (newQty.get(pid) ?? 0) + Number(l.qtySold ?? 0))
-          }
-
-          const updates: Array<{ storeId: string; productId: string; onHandQty: number }> = []
-
-          for (const [pid, soldQty] of newQty.entries()) {
-            const inv = a.data.inventory.find(
-              (x: any) => x.storeId === g.storeId && x.productId === pid
-            )
-            const current = Number(inv?.onHandQty ?? 0)
-            const nextQty = Math.max(0, current - soldQty)
-
-            updates.push({
-              storeId: g.storeId,
-              productId: pid,
-              onHandQty: nextQty,
-            })
-          }
-
-          if (updates.length > 0) {
-            await upsertInventoryItemsBatchDB(updates)
-          }
-        }
       }
 
+      const receipts = await inventoryOperation<SettlementReceipt[]>("settlement_upload", groups)
+      if (receipts.some(receipt => receipt.shortages.length)) {
+        toast.message("일부 제품의 판매 수량이 재고보다 많아 재고가 0으로 조정되었습니다.")
+      }
       toast.success("정산 저장이 완료되었습니다.")
 
       setRows(null)
@@ -936,9 +831,10 @@ export default function SettlementUploader({ onSaved, onManualSettlement }: Sett
       toast.error(`정산(v2) 저장 실패: ${e?.message ?? e}`)
       await a.refresh()
     } finally {
+      uploadSaving.current = false
       setBusy(false)
     }
-  }, [rows, a, lastFileName, applyToInventory, onSaved])
+  }, [rows, a, lastFileName, applyToInventory, onSaved, commissionRate, commissionEditing])
 
   if (a.errorMsg) return <ErrorState message={a.errorMsg} onRetry={a.refresh} />
 

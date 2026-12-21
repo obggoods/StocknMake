@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { Trash2 } from "lucide-react"
 import { supabase } from "@/lib/supabaseClient"
 import PageHeader from "@/app/layout/PageHeader"
@@ -20,14 +20,11 @@ import { useAppData } from "@/features/core/useAppData"
 import {
   listSettlementsDB,
   getSettlementDetailDB,
-  deleteSettlementV2DB,
-  deleteManualSettlementDB,
+  deleteSettlementWithInventoryDB,
   applyManualSettlementInventoryDB,
-  listSettlementLinesV2DB,
-  upsertInventoryItemDB,
-  recomputeSettlementProductStatsDB,
   listSettlementProductStatsDB,
 } from "@/data/store.supabase"
+import { getInventoryRestoreStatus, type RestoreStatus } from "@/data/inventoryHistory"
 
 import { toast } from "@/lib/toast"
 import {
@@ -104,11 +101,12 @@ export default function SettlementsPage() {
     id: string
     storeId: string
     month: string
-    applyToInventory: boolean
-    manual: boolean
-    inventoryAppliedAt: string | null
   } | null>(null)
-  const [restoreOnDelete, setRestoreOnDelete] = useState(true)
+  const [restoreOnDelete, setRestoreOnDelete] = useState(false)
+  const [restoreStatus, setRestoreStatus] = useState<RestoreStatus | "checking" | "error">("checking")
+  const deletingRef = useRef(false)
+  const restoreLookup = useRef(0)
+  const applyingRef = useRef(false)
   const [costPickerOpen, setCostPickerOpen] = useState(false)
   const [targetLine, setTargetLine] = useState<any | null>(null)
   const [createProfileOpen, setCreateProfileOpen] = useState(false)
@@ -361,79 +359,56 @@ export default function SettlementsPage() {
     }
   }
 
-  const doDelete = () => {
-    if (!deleteTarget) return
-    setDeleteBusy(true)
-
-    const target = deleteTarget
-    const restore = restoreOnDelete
-    const deletingId = target.id
-
-    // 모달 닫기
-    setDeleteOpen(false)
-    setDeleteTarget(null)
-
-    // Optimistic
-    setItems((prev) => prev.filter((x) => x.id !== deletingId))
-    if (selectedId === deletingId) {
-      setSelectedId("")
-      setDetail(null)
+  const applyCurrentSettlement = async () => {
+    const settlement = detail?.settlement
+    if (!settlement || applyingRef.current || settlement.inventory_applied_at) return
+    if (!window.confirm("이 정산의 판매 수량을 해당 입점처 재고에 반영하시겠습니까?")) return
+    applyingRef.current = true
+    setInventoryBusy(true)
+    try {
+      const result = await applyManualSettlementInventoryDB({ settlementId: settlement.id })
+      if (result.shortages.length) toast.message("일부 제품의 판매 수량이 재고보다 많아 재고가 0으로 조정되었습니다.")
+      toast.success("재고 반영 완료")
+      await load()
+      await openDetail(settlement.id)
+    } catch (error) {
+      toast.error(`재고 반영 실패: ${error instanceof Error ? error.message : String(error)}`)
+    } finally {
+      applyingRef.current = false
+      setInventoryBusy(false)
     }
+  }
 
-    ; (async () => {
-      try {
-        const loadingId = (toast as any).loading?.("삭제 중...")
-
-        // (선택) 재고 복원
-        if (target.applyToInventory && restore) {
-          const lines = await listSettlementLinesV2DB({ settlementId: deletingId })
-
-          const restoreMap = new Map<string, number>()
-          for (const l of lines ?? []) {
-            const pid = String((l as any).product_id ?? (l as any).productId ?? "")
-            if (!pid) continue
-            const q = Number((l as any).qty_sold ?? (l as any).qtySold ?? 0)
-            restoreMap.set(pid, (restoreMap.get(pid) ?? 0) + q)
-          }
-
-          for (const [pid, restoreQty] of restoreMap.entries()) {
-            const inv = (a.data.inventory ?? []).find(
-              (x: any) => String(x.storeId) === String(target.storeId) && String(x.productId) === String(pid)
-            )
-            const current = Number(inv?.onHandQty ?? 0)
-            const nextQty = current + restoreQty
-
-            await upsertInventoryItemDB({
-              storeId: target.storeId,
-              productId: pid,
-              onHandQty: nextQty,
-            })
-          }
-        }
-
-        if (target.manual) {
-          await deleteManualSettlementDB({ settlementId: deletingId })
-        } else {
-          await deleteSettlementV2DB({ settlementId: deletingId })
-        }
-
-        await recomputeSettlementProductStatsDB({
-          marketplaceId: target.storeId,
-          periodMonth: target.month,
-        })
-
-        if (loadingId) (toast as any).dismiss?.(loadingId)
-        toast.success(target.applyToInventory && restore ? "삭제 완료 (재고 복원됨)" : "정산 데이터가 삭제되었습니다.")
-
-        await a.refresh()
-        await load()
-      } catch (e: any) {
-        toast.error(`삭제 실패: ${e?.message ?? String(e)}`)
-        await load()
-      } finally {
-        setDeleteBusy(false)
+  const doDelete = async () => {
+    if (!deleteTarget || deletingRef.current || restoreStatus === "checking") return
+    deletingRef.current = true
+    setDeleteBusy(true)
+    try {
+      const result = await deleteSettlementWithInventoryDB({
+        settlementId: deleteTarget.id, restore: restoreOnDelete && restoreStatus === "eligible",
+      })
+      setDeleteOpen(false)
+      setDeleteTarget(null)
+      if (selectedId === deleteTarget.id) {
+        setSelectedId("")
+        setDetail(null)
       }
-    })()
+      toast.success(result.inventory_restored ? "삭제 완료 (재고 복원됨)" : "정산 데이터가 삭제되었습니다.")
+      await a.refresh()
+      await load()
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      if (message === "INVENTORY_RESTORE_BASIS_CHANGED" || message === "INVENTORY_RESTORE_UNVERIFIED") {
+        setRestoreStatus(message === "INVENTORY_RESTORE_BASIS_CHANGED" ? "basis_changed" : "unverified")
+        setRestoreOnDelete(false)
+        toast.error("자동 복원할 수 없어요. 안내를 확인한 뒤 다시 선택해 주세요.")
+      } else {
+        toast.error(message)
+      }
+    } finally {
+      deletingRef.current = false
+      setDeleteBusy(false)
+    }
   }
 
   if (a.errorMsg) return <ErrorState message={a.errorMsg} onRetry={a.refresh} />
@@ -491,7 +466,7 @@ export default function SettlementsPage() {
               value={selectedYear}
               onValueChange={(nextYear) => {
                 const options = monthNumOptions(Number(nextYear))
-                const nextMonth = options.some((option) => option.value === selectedMonthNum) ? selectedMonthNum : options.at(-1)?.value ?? "01"
+                const nextMonth = options.some((option) => option.value === selectedMonthNum) ? selectedMonthNum : options[options.length - 1]?.value ?? "01"
                 setMonth(`${nextYear}-${nextMonth}`)
               }}
               options={yearOptions(6).map((y) => ({ value: y, label: `${y}년` }))}
@@ -575,11 +550,17 @@ export default function SettlementsPage() {
                             id: s.id,
                             storeId: s.marketplace_id,
                             month: s.period_month,
-                            applyToInventory: Boolean(s.apply_to_inventory),
-                            manual: s.settlement_type === "detailed" && !s.source_filename,
-                            inventoryAppliedAt: s.inventory_applied_at ?? null,
                           })
-                            setRestoreOnDelete(Boolean(s.apply_to_inventory || s.inventory_applied_at))
+                          const lookup = ++restoreLookup.current
+                          setRestoreOnDelete(false)
+                          setRestoreStatus("checking")
+                          void getInventoryRestoreStatus(s.id).then(status => {
+                            if (restoreLookup.current !== lookup) return
+                            setRestoreStatus(status)
+                            setRestoreOnDelete(status === "eligible")
+                          }).catch(() => {
+                            if (restoreLookup.current === lookup) setRestoreStatus("error")
+                          })
                           setDeleteOpen(true)
                         }}
                       >
@@ -603,7 +584,16 @@ export default function SettlementsPage() {
 
         {detail ? (
           <div className="mt-4 space-y-2">
-            <div className="flex items-center justify-between gap-3"><div className="text-sm font-medium">정산 상세</div>{detail.settlement?.settlement_type === "detailed" && !detail.settlement?.source_filename ? <AppButton type="button" variant="outline" size="sm" disabled={inventoryBusy || Boolean(detail.settlement?.inventory_applied_at)} onClick={async () => { if (detail.settlement?.inventory_applied_at) return; if (!window.confirm("이 정산의 판매 수량을 해당 입점처 재고에 반영하시겠습니까?\n\n제품별 판매 수량만큼 해당 입점처 재고가 차감됩니다.")) return; setInventoryBusy(true); try { const result = await applyManualSettlementInventoryDB({ settlementId: detail.settlement.id }); if (result.shortages.length) toast.message("일부 제품의 판매 수량이 재고보다 많아 재고가 0으로 조정되었습니다."); toast.success("재고 반영 완료"); await load(); await openDetail(detail.settlement.id) } catch (e: any) { toast.error(`재고 반영 실패: ${e?.message ?? String(e)}`) } finally { setInventoryBusy(false) } }}>{inventoryBusy ? "반영 중..." : detail.settlement?.inventory_applied_at ? "재고 반영 완료" : "재고 반영"}</AppButton> : null}</div>
+            <div className="flex items-center justify-between gap-3">
+              <div className="text-sm font-medium">정산 상세</div>
+              {detail.settlement?.settlement_type === "detailed" && !detail.settlement.source_filename && (
+                <AppButton type="button" variant="outline" size="sm"
+                  disabled={inventoryBusy || Boolean(detail.settlement.inventory_applied_at)}
+                  onClick={applyCurrentSettlement}>
+                  {inventoryBusy ? "반영 중..." : detail.settlement.inventory_applied_at ? "재고 반영 완료" : "재고 반영"}
+                </AppButton>
+              )}
+            </div>
             <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
               <AppCard title="총원가">
                 <div className="text-lg font-semibold">
@@ -751,7 +741,7 @@ export default function SettlementsPage() {
           open={deleteOpen}
           onOpenChange={(o) => {
             setDeleteOpen(o)
-            if (!o) setDeleteTarget(null)
+            if (!o) { restoreLookup.current += 1; setDeleteTarget(null) }
           }}
           title="정산 데이터를 삭제할까요?"
           description={
@@ -762,33 +752,27 @@ export default function SettlementsPage() {
                   : "정산 데이터를 삭제합니다."}
               </div>
 
-              {deleteTarget?.manual ? (
-                <div className="text-sm text-muted-foreground">
-                  {deleteTarget.inventoryAppliedAt
-                    ? "삭제 시 판매 수량만큼 해당 입점처 재고가 자동으로 복원됩니다."
-                    : "이 정산은 재고에 반영되지 않았으므로 삭제 시 재고는 변경되지 않습니다."}
-                </div>
-              ) : (
-                <label className="flex items-center gap-2">
-                  <input
-                    type="checkbox"
-                    className="h-4 w-4"
-                    checked={restoreOnDelete}
-                    disabled={!deleteTarget?.applyToInventory}
-                    onChange={(e) => setRestoreOnDelete(e.target.checked)}
-                  />
-                  <span className={deleteTarget?.applyToInventory ? "" : "text-muted-foreground"}>
-                    삭제 시 재고도 복원하기
-                    {!deleteTarget?.applyToInventory ? " (이 정산은 재고차감 미적용)" : ""}
-                  </span>
+              {restoreStatus === "eligible" ? (
+                <label className="flex items-center gap-2 text-sm">
+                  <input type="checkbox" className="h-4 w-4" checked={restoreOnDelete}
+                    onChange={event => setRestoreOnDelete(event.target.checked)} />
+                  실제 차감된 수량을 복원하기
                 </label>
+              ) : (
+                <p className="text-sm text-muted-foreground" aria-live="polite">
+                  {restoreStatus === "checking" ? "복원 가능 여부를 확인하고 있어요."
+                    : restoreStatus === "basis_changed" ? "차감 이후 재고 기준이 바뀌어 자동 복원할 수 없어요. 복원 없이 삭제한 뒤 재고 화면에서 조정할 수 있어요."
+                    : restoreStatus === "unverified" ? "실제 차감량을 확인할 수 없어요. 복원 없이 삭제한 뒤 재고 화면에서 조정할 수 있어요."
+                    : restoreStatus === "error" ? "복원 가능 여부를 조회하지 못했어요. 복원 없이 삭제하거나 새로고침 후 다시 확인해 주세요."
+                    : "삭제 시 재고 수량은 변경되지 않아요."}
+                </p>
               )}
             </div>
           }
           confirmText="삭제"
           cancelText="취소"
           destructive
-          busy={deleteBusy}
+          busy={deleteBusy || restoreStatus === "checking"}
           onConfirm={doDelete}
         />
         <ConfirmDialog

@@ -972,8 +972,9 @@ export default function MarginCalculatorPage(props?: {
     const v = clamp(toNumber(raw), 0)
     const result = await upsertLibraryItem(it.name, v)
 
-    if ((result?.changedCount ?? 0) > 0) {
-      toast.success(`라이브러리 단가를 저장하고 원가 프로필 ${result.changedCount}개에 반영했습니다.`)
+    const changedCount = result?.changedCount ?? 0
+    if (changedCount > 0) {
+      toast.success(`라이브러리 단가를 저장하고 원가 프로필 ${changedCount}개에 반영했습니다.`)
     } else {
       toast.success("라이브러리 단가를 저장했습니다.")
     }

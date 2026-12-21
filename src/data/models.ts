@@ -45,6 +45,7 @@ export type InventoryItem = {
   productId: Id;
   onHandQty: number;
   updatedAt: number;
+  writeVersion?: string | null;
 };
 
 export type Settlement = {

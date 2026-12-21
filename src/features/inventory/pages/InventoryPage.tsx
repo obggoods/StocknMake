@@ -3,11 +3,9 @@ import { useNavigate, useSearchParams } from "react-router-dom"
 
 import PageHeader from "@/app/layout/PageHeader"
 import { useAppData } from "@/features/core/useAppData"
-import {
-  updateProductHeadquartersStockQtyDB,
-  upsertInventoryItemDB,
-  upsertInventoryItemsBatchDB,
-} from "@/data/store.supabase"
+import { updateProductHeadquartersStockQtyDB } from "@/data/store.supabase"
+import { inventoryOperation, inventoryVersionConflictMessage, type SavedStock, type StockWrite } from "@/data/inventoryHistory"
+import { InventoryHistoryDialog } from "../components/InventoryHistoryDialog"
 
 import { AppButton } from "@/components/app/AppButton"
 import { AppCard } from "@/components/app/AppCard"
@@ -36,6 +34,12 @@ function num(n: unknown, fallback = 0) {
 
 function toKey(v: unknown) {
   return String(v ?? "")
+}
+
+function stockQuantity(value: string) {
+  const text = value.trim()
+  const quantity = Number(text)
+  return /^\d+$/.test(text) && Number.isInteger(quantity) && quantity <= 2147483647 ? quantity : null
 }
 
 function safeFilename(name: string) {
@@ -292,6 +296,8 @@ export default function InventoryPage() {
 
   const [csvUploadMode, setCsvUploadMode] = useState<"replace" | "add">("add")
   const [csvPreviewOpen, setCsvPreviewOpen] = useState(false)
+  const [historyOpen, setHistoryOpen] = useState(false)
+  const csvSavingRef = useRef(false)
   const [csvPendingRows, setCsvPendingRows] = useState<
     Array<{
       storeId: string
@@ -299,6 +305,8 @@ export default function InventoryPage() {
       onHandQty: number
       inputQty: number
       existingQty: number
+      expectedExists: boolean
+      expectedVersion: string | null
       nextQtyReplace: number
       nextQtyAdd: number
       name: string
@@ -749,42 +757,38 @@ const storeById = useMemo(
     }
   }, [])
 
-  const setQtyLocal = useCallback(
-    (storeId: string, productId: string, nextQty: number) => {
-      a.setData((prev) => {
-        const inv = prev.inventory ?? []
-        const idx = inv.findIndex((x: any) => String(x.storeId) === storeId && String(x.productId) === productId)
-
-        const nextInv =
-          idx >= 0
-            ? inv.map((x: any, i: number) => (i === idx ? { ...x, onHandQty: nextQty, updatedAt: Date.now() } : x))
-            : [{ storeId, productId, onHandQty: nextQty, updatedAt: Date.now() }, ...inv]
-
-        return { ...prev, inventory: nextInv, updatedAt: Date.now() }
+  const saveQuantity = async (input: HTMLInputElement, item: {
+    storeId: string; productId: string; onHandQty: number; updatedAt?: number; writeVersion?: string | null
+  }) => {
+    const next = stockQuantity(input.value)
+    if (next === null) {
+      input.value = String(item.onHandQty)
+      toast.error("재고 수량은 0 이상의 정수로 입력해 주세요.")
+      return
+    }
+    if (next === item.onHandQty) return
+    input.disabled = true
+    try {
+      const [saved] = await inventoryOperation<SavedStock[]>("manual", [{
+        storeId: item.storeId, productId: item.productId, quantity: next,
+        expectedExists: item.updatedAt !== undefined, expectedVersion: item.writeVersion ?? null,
+      } satisfies StockWrite])
+      a.setData(prev => {
+        const updatedAt = Date.now()
+        const updated = { storeId: saved.storeId, productId: saved.productId, onHandQty: saved.quantity,
+          updatedAt, writeVersion: saved.writeVersion }
+        return { ...prev, updatedAt, inventory: [
+          updated, ...prev.inventory.filter(i => i.storeId !== item.storeId || i.productId !== item.productId),
+        ] }
       })
-    },
-    [a]
-  )
-
-  const scheduleSaveQty = useCallback(
-    (storeId: string, productId: string, nextQty: number) => {
-      const key = `${storeId}__${productId}`
-
-      const prevTimer = saveTimersRef.current[key]
-      if (prevTimer) window.clearTimeout(prevTimer)
-
-      saveTimersRef.current[key] = window.setTimeout(async () => {
-        try {
-          await upsertInventoryItemDB({ storeId, productId, onHandQty: nextQty })
-        } catch (e) {
-          console.error(e)
-          toast.error("재고 저장에 실패했어요.")
-          await a.refresh()
-        }
-      }, 500)
-    },
-    [a]
-  )
+    } catch (error) {
+      input.value = String(item.onHandQty)
+      toast.error(error instanceof Error ? error.message : "재고 저장에 실패했어요.")
+      await a.refresh()
+    } finally {
+      input.disabled = false
+    }
+  }
 
   const setHeadquartersQtyLocal = useCallback(
     (productId: string, nextQty: number) => {
@@ -1127,6 +1131,8 @@ if (mappedRows.length < 1) {
           onHandQty: number
           inputQty: number
           existingQty: number
+          expectedExists: boolean
+          expectedVersion: string | null
           nextQtyReplace: number
           nextQtyAdd: number
           name: string
@@ -1142,9 +1148,13 @@ if (mappedRows.length < 1) {
           const sku = getCell(row, ["sku"])
           const qtyRaw = getCell(row, ["qty", "수량", "재고수량", "onhandqty"])
 
-          const inputQty = Math.max(0, Math.floor(Number(qtyRaw || 0)))
+          const inputQty = stockQuantity(qtyRaw)
+          if (inputQty === null) {
+            toast.error("파일의 모든 재고 수량을 0 이상의 정수로 입력해 주세요.")
+            return
+          }
 
-          if ((!name && !sku) || inputQty < 0) {
+          if (!name && !sku) {
             skipped += 1
             skippedRows.push({
               rowIndex: skipped + previewRows.length,
@@ -1152,7 +1162,7 @@ if (mappedRows.length < 1) {
               name,
               sku,
               qtyRaw,
-              reason: !name && !sku ? "제품명 또는 SKU가 필요합니다." : "수량 값이 올바르지 않습니다.",
+              reason: "제품명 또는 SKU가 필요합니다.",
             })
             continue
           }
@@ -1221,6 +1231,8 @@ if (mappedRows.length < 1) {
             onHandQty: inputQty,
             inputQty,
             existingQty,
+            expectedExists: existingInv !== undefined,
+            expectedVersion: existingInv?.writeVersion ?? null,
             nextQtyReplace: inputQty,
             nextQtyAdd: existingQty + inputQty,
             name: String(product.name ?? "제품"),
@@ -1236,6 +1248,10 @@ if (mappedRows.length < 1) {
           return
         }
 
+        if (new Set(previewRows.map(row => row.productId)).size !== previewRows.length) {
+          toast.error("같은 제품이 여러 행에 있어요. 한 제품을 한 행에 입력해 주세요.")
+          return
+        }
         setCsvPendingRows(previewRows)
         setCsvSkippedCount(skipped)
         setCsvSkippedRows(skippedRows)
@@ -1253,22 +1269,26 @@ if (mappedRows.length < 1) {
   )
 
   const confirmInventoryCsvUpload = useCallback(async () => {
+    if (csvSavingRef.current) return
     if (!csvPendingRows.length) {
       toast.error("반영할 데이터가 없습니다.")
       return
     }
 
     try {
+      csvSavingRef.current = true
       setCsvUploading(true)
 
       const items = csvPendingRows.map((row) => ({
         storeId: row.storeId,
         productId: row.productId,
-        onHandQty: csvUploadMode === "replace" ? row.nextQtyReplace : row.nextQtyAdd,
+        quantity: row.inputQty,
+        ...(csvUploadMode === "replace" ? {
+          expectedExists: row.expectedExists, expectedVersion: row.expectedVersion,
+        } : {}),
       }))
 
-      await upsertInventoryItemsBatchDB(items)
-      await a.refresh()
+      await inventoryOperation<SavedStock[]>(csvUploadMode === "replace" ? "overwrite" : "incoming", items)
 
       toast.success(
         `재고 ${items.length}건 반영 완료${csvSkippedCount > 0 ? ` / ${csvSkippedCount}건 건너뜀` : ""}`
@@ -1279,10 +1299,18 @@ if (mappedRows.length < 1) {
       setCsvSkippedCount(0)
       setCsvSkippedRows([])
       setCsvSelectedFileName("")
+      await a.refresh()
     } catch (e) {
       console.error("inventory csv confirm error:", e)
-      toast.error("재고 반영에 실패했어요.")
+      if (e instanceof Error && e.message === inventoryVersionConflictMessage) {
+        toast.error("미리보기 이후 재고가 변경됐어요. 파일을 다시 선택해 새 미리보기를 확인해 주세요.")
+        setCsvPreviewOpen(false)
+        await a.refresh()
+      } else {
+        toast.error(e instanceof Error ? e.message : "재고 반영에 실패했어요.")
+      }
     } finally {
+      csvSavingRef.current = false
       setCsvUploading(false)
     }
   }, [csvPendingRows, csvUploadMode, csvSkippedCount, a])
@@ -1310,7 +1338,16 @@ if (mappedRows.length < 1) {
       <PageHeader
         title="재고"
         description="입점처별 재고 현황과 제작 필요 수량을 한 번에 관리합니다."
+        action={<AppButton variant="outline" onClick={() => setHistoryOpen(true)}>재고 변동 이력</AppButton>}
       />
+      {historyOpen && (
+        <InventoryHistoryDialog
+          initialLocation={stockScope === "headquarters" ? "headquarters" : selectedStoreId === "__all__"
+            ? "all" : { storeId: selectedStoreId }}
+          currentStores={data.stores}
+          onClose={() => setHistoryOpen(false)}
+        />
+      )}
 
       <Tabs
         value={stockScope}
@@ -1514,25 +1551,16 @@ if (mappedRows.length < 1) {
 
                             <TableCell className="text-right">
                               <input
+                                key={`${current}:${it.writeVersion ?? ""}`}
                                 ref={(el) => {
                                   qtyInputRefs.current[rowIndex] = el
                                 }}
-                                type="number"
+                                type="text"
                                 inputMode="numeric"
+                                aria-label={`${sName} ${pName} 재고 수량`}
                                 className="h-9 w-[92px] rounded-md border bg-background px-2 text-right tabular-nums focus:outline-none focus:ring-2 focus:ring-ring"
-                                value={current}
-                                onChange={(e) => {
-                                  const v = Number(e.target.value)
-                                  const nextQty = Number.isFinite(v) ? Math.max(0, Math.floor(v)) : 0
-                                  setQtyLocal(String(it.storeId), String(it.productId), nextQty)
-                                  scheduleSaveQty(String(it.storeId), String(it.productId), nextQty)
-                                }}
-                                onBlur={(e) => {
-                                  const v = Number((e.target as HTMLInputElement).value)
-                                  const nextQty = Number.isFinite(v) ? Math.max(0, Math.floor(v)) : 0
-                                  setQtyLocal(String(it.storeId), String(it.productId), nextQty)
-                                  scheduleSaveQty(String(it.storeId), String(it.productId), nextQty)
-                                }}
+                                defaultValue={current}
+                                onBlur={(e) => void saveQuantity(e.currentTarget, it)}
                                 onKeyDown={(e) => {
                                   if (e.key === "Enter" || e.key === "ArrowDown") {
                                     e.preventDefault()
@@ -1762,6 +1790,7 @@ if (mappedRows.length < 1) {
                             }}
                             type="number"
                             inputMode="numeric"
+                            aria-label={`${row.name} 본사 보유 재고 수량`}
                             className="h-9 w-[104px] rounded-md border bg-background px-2 text-right tabular-nums focus:outline-none focus:ring-2 focus:ring-ring"
                             value={row.headquartersQty}
                             onChange={(e) => {

@@ -2,6 +2,7 @@
 import { supabase } from "../lib/supabaseClient"
 import type { AppData, Product, Store } from "./models"
 import { createEmptyData } from "./store"
+import { inventoryOperation, type SettlementReceipt } from "./inventoryHistory"
 
 // 🔒 전환용 유지보수 모드
 const IS_MAINTENANCE = false
@@ -51,6 +52,7 @@ type DBInventory = {
   product_id: string
   on_hand_qty: number | null
   updated_at: string
+  write_version?: string | null
 }
 
 /**
@@ -268,8 +270,11 @@ export async function loadDataFromDB(): Promise<AppData> {
 
     supabase
       .from("inventory")
-      .select("store_id,product_id,on_hand_qty,updated_at")
-      .eq("user_id", userId),
+      .select("store_id,product_id,on_hand_qty,updated_at,write_version")
+      .eq("user_id", userId)
+      .then((response) => response.error?.code === "42703"
+        ? supabase.from("inventory").select("store_id,product_id,on_hand_qty,updated_at").eq("user_id", userId)
+        : response),
 
     // settlements v2 (new engine header list)
     supabase
@@ -365,6 +370,7 @@ export async function loadDataFromDB(): Promise<AppData> {
       productId: i.product_id,
       onHandQty: i.on_hand_qty ?? 0,
       updatedAt: new Date(i.updated_at).getTime(),
+      writeVersion: i.write_version ?? null,
     })),
 
     storeProductStates: (sps ?? []).map((x: any) => ({
@@ -1125,13 +1131,16 @@ export async function updateProductHeadquartersStockQtyDB(input: {
   const userId = await requireUserId()
   const nextQty = Math.max(0, Math.floor(Number(input.headquartersStockQty) || 0))
 
-  const { error } = await supabase
+  const { data, error } = await supabase
     .from("products")
     .update({ headquarters_stock_qty: nextQty })
     .eq("user_id", userId)
     .eq("id", input.productId)
+    .select("id")
+    .maybeSingle()
 
   if (error) throw error
+  if (!data) throw new Error("본사 재고를 수정할 제품을 찾을 수 없어요.")
 }
 
 export async function deleteProductsBulkDB(input: {
@@ -1479,7 +1488,6 @@ export async function createManualSettlementDB(input: {
   periodMonth: string
   items: Array<{ productId: string; quantity: number; unitPrice: number }>
 }) {
-  const userId = await requireUserId()
   const month = String(input.periodMonth ?? "")
   const items = input.items.filter(
     (item) =>
@@ -1495,47 +1503,20 @@ export async function createManualSettlementDB(input: {
     throw new Error("정산 입력값이 올바르지 않습니다.")
   }
 
-  const productIds = [...new Set(items.map((item) => item.productId))]
-  if (productIds.length !== items.length) throw new Error("같은 제품은 한 번만 등록할 수 있습니다.")
-
-  const [{ data: store, error: storeError }, { data: products, error: productsError }, { data: existing, error: existingError }, { data: setting, error: settingError }] =
-    await Promise.all([
-      supabase.from("stores").select("id,commission_rate").eq("user_id", userId).eq("id", input.marketplaceId).maybeSingle(),
-      supabase.from("products").select("id,name,sku,price").eq("user_id", userId).in("id", productIds),
-      supabase.from("settlements_v2").select("id").eq("user_id", userId).eq("marketplace_id", input.marketplaceId).eq("period_month", month).eq("settlement_type", "detailed").limit(1).maybeSingle(),
-      supabase.from("marketplace_settings").select("commission_rate").eq("user_id", userId).eq("marketplace_id", input.marketplaceId).maybeSingle(),
-    ])
-
-  if (storeError || productsError || existingError || settingError) throw storeError ?? productsError ?? existingError ?? settingError
-  if (!store || (products ?? []).length !== productIds.length) throw new Error("입점처 또는 제품 권한을 확인할 수 없습니다.")
-  if (existing) throw new Error("DUPLICATE_SETTLEMENT")
-
-  const configuredRate = Number(setting?.commission_rate ?? 0)
-  const commissionRate = configuredRate > 0 ? configuredRate : Number(store.commission_rate ?? 0) / 100
-
-  const { data, error } = await supabase.rpc("create_manual_settlement_with_inventory", {
-    p_marketplace_id: input.marketplaceId,
-    p_period_month: month,
-    p_commission_rate: commissionRate,
-    p_items: items,
+  const receipt = await inventoryOperation<SettlementReceipt>("manual_settlement", {
+    marketplaceId: input.marketplaceId,
+    periodMonth: month,
+    lines: items,
   })
-  if (error) throw error
-  const settlementId = String((data as any)?.settlement_id ?? "")
-  if (!settlementId) throw new Error("정산 생성 결과가 없습니다.")
-  await recomputeSettlementProductStatsDB({ marketplaceId: input.marketplaceId, periodMonth: month })
-  return { settlementId, shortages: (data as any)?.shortages ?? [] }
+  return { settlementId: receipt.settlement_id, shortages: receipt.shortages }
 }
 
 export async function applyManualSettlementInventoryDB(input: { settlementId: string }) {
-  const { data, error } = await supabase.rpc("apply_manual_settlement_inventory", { p_settlement_id: input.settlementId })
-  if (error) throw error
-  return data as { already_applied: boolean; shortages: Array<{ product_id: string; before_qty: number; sold_qty: number; shortage_qty: number }> }
+  return inventoryOperation<{ already_applied: boolean; shortages: SettlementReceipt["shortages"] }>("apply_settlement", input)
 }
 
-export async function deleteManualSettlementDB(input: { settlementId: string }) {
-  const { data, error } = await supabase.rpc("delete_manual_settlement", { p_settlement_id: input.settlementId })
-  if (error) throw error
-  return data as { inventory_restored: boolean }
+export async function deleteSettlementWithInventoryDB(input: { settlementId: string; restore: boolean }) {
+  return inventoryOperation<{ inventory_restored: boolean }>("delete_settlement", input)
 }
 
 export async function replaceSettlementLinesDB(input: {

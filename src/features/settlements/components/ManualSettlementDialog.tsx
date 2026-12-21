@@ -6,6 +6,7 @@ import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, Command
 import { AppButton } from "@/components/app/AppButton"
 import { AppInput } from "@/components/app/AppInput"
 import { createManualSettlementDB, getMarketplaceCommissionRateDB } from "@/data/store.supabase"
+import { inventoryUpgradeMessage } from "@/data/inventoryHistory"
 import { formatCommissionPercent } from "@/lib/commissionRate"
 import { toast } from "@/lib/toast"
 import { supabase } from "@/lib/supabaseClient"
@@ -90,7 +91,7 @@ export function ManualSettlementDialog(props: { open: boolean; onOpenChange: (op
         try {
           const raw = localStorage.getItem(draftKey(userId))
           const draft = raw ? JSON.parse(raw) as SettlementDraft : null
-          const valid = draft && draft.savedAt > Date.now() - 30 * 24 * 60 * 60 * 1000 && /^\d{4}-(0[1-9]|1[0-2])$/.test(draft.periodMonth) && props.stores.some((store) => store.id === draft.marketplaceId) && draft.products.every((item) => props.products.some((product) => product.id === item.productId) && parseQuantity(item.quantity) > 0 && parseUnitPrice(item.unitPrice) != null)
+          const valid = draft && draft.savedAt > Date.now() - 30 * 24 * 60 * 60 * 1000 && /^\d{4}-(0[1-9]|1[0-2])$/.test(draft.periodMonth) && props.stores.some((store) => store.id === draft.marketplaceId) && draft.products.every((item) => props.products.some((product) => product.id === item.productId) && (parseQuantity(item.quantity) ?? 0) > 0 && parseUnitPrice(item.unitPrice) != null)
           if (valid) setDraftPrompt(draft)
           else if (raw) localStorage.removeItem(draftKey(userId))
         } catch { localStorage.removeItem(draftKey(userId)) }
@@ -196,7 +197,7 @@ export function ManualSettlementDialog(props: { open: boolean; onOpenChange: (op
       await props.onSaved(); if (authUserId) localStorage.removeItem(draftKey(authUserId)); toast.success("정산이 등록되었습니다."); props.onOpenChange(false)
     } catch (error: unknown) {
       const message = error instanceof Error ? error.message : ""
-      toast.error(message === "DUPLICATE_SETTLEMENT" ? `${month} ${selectedStore?.name ?? "입점처"} 정산이 이미 존재합니다.` : "정산을 등록하지 못했습니다. 잠시 후 다시 시도해주세요.")
+      toast.error(message === "DUPLICATE_SETTLEMENT" ? `${month} ${selectedStore?.name ?? "입점처"} 정산이 이미 존재합니다.` : message === inventoryUpgradeMessage ? message : "정산을 등록하지 못했습니다. 잠시 후 다시 시도해주세요.")
     } finally { setSaving(false) }
   }
 
